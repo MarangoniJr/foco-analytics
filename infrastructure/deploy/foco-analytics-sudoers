@@ -1,0 +1,1 @@
+foco-deploy ALL=(root) NOPASSWD: /opt/foco-analytics-deploy/deploy.sh

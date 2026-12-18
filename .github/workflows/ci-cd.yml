@@ -1,0 +1,240 @@
+name: FOCO Analytics - CI/CD
+
+on:
+  push:
+    branches:
+      - master
+
+  pull_request:
+    branches:
+      - master
+
+  workflow_dispatch:
+    inputs:
+      allow_migrations:
+        description: "Autorizar novas migracoes do banco de producao"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  ci:
+    name: Build and integration validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      - name: Build backend
+        run: |
+          docker build \
+            -t foco-analytics-backend:ci \
+            ./backend
+
+      - name: Build frontend
+        run: |
+          docker build \
+            --build-arg VITE_API_URL=/api \
+            -t foco-analytics-frontend:ci \
+            ./frontend
+
+      - name: Create temporary PostgreSQL
+        run: |
+          set -euo pipefail
+
+          docker network create foco-ci
+
+          docker run -d \
+            --name ci-postgres \
+            --network foco-ci \
+            -e POSTGRES_USER=foco_ci \
+            -e POSTGRES_PASSWORD=ci_test_only \
+            -e POSTGRES_DB=foco_analytics \
+            postgres:17
+
+          for i in $(seq 1 60); do
+            if docker exec ci-postgres \
+              pg_isready -h 127.0.0.1 \
+              -U foco_ci -d foco_analytics; then
+              break
+            fi
+            sleep 2
+          done
+
+          docker exec ci-postgres \
+            psql -v ON_ERROR_STOP=1 \
+            -U foco_ci -d foco_analytics \
+            -c "CREATE SCHEMA analytics AUTHORIZATION foco_ci;" \
+            -c "ALTER ROLE foco_ci IN DATABASE foco_analytics SET search_path TO analytics;"
+
+      - name: Prepare test environment
+        run: |
+          umask 077
+
+          JWT_KEY=$(openssl rand -hex 64)
+          FERNET_KEY=$(openssl rand -base64 32 | tr '+/' '-_')
+
+          cat > "$RUNNER_TEMP/backend.env" <<ENV
+          DATABASE_URL=postgresql+asyncpg://foco_ci:ci_test_only@ci-postgres:5432/foco_analytics
+          JWT_SECRET_KEY=$JWT_KEY
+          ENCRYPTION_KEY=$FERNET_KEY
+          COOKIE_SECURE=false
+          FRONTEND_ORIGIN=http://localhost:18080
+          SUPERADMIN_EMAIL=ci@example.com
+          SUPERADMIN_PASSWORD=CI_Test_Only_123456
+          ENV
+
+      - name: Test database migrations
+        run: |
+          docker run --rm \
+            --network foco-ci \
+            --env-file "$RUNNER_TEMP/backend.env" \
+            foco-analytics-backend:ci \
+            alembic upgrade head
+
+      - name: Test initial database records
+        run: |
+          docker run --rm \
+            --network foco-ci \
+            --env-file "$RUNNER_TEMP/backend.env" \
+            foco-analytics-backend:ci \
+            python -m app.seed
+
+      - name: Start integration environment
+        run: |
+          docker run -d \
+            --name backend \
+            --network foco-ci \
+            --env-file "$RUNNER_TEMP/backend.env" \
+            foco-analytics-backend:ci
+
+          docker run -d \
+            --name frontend \
+            --network foco-ci \
+            -p 127.0.0.1:18080:80 \
+            foco-analytics-frontend:ci
+
+      - name: Test frontend and API
+        run: |
+          set -euo pipefail
+
+          curl --fail --silent --show-error \
+            --retry 20 --retry-all-errors \
+            --retry-delay 2 \
+            --max-time 10 \
+            http://127.0.0.1:18080/ > /dev/null
+
+          RESULT=$(curl --fail --silent --show-error \
+            --retry 20 --retry-all-errors \
+            --retry-delay 2 \
+            --max-time 10 \
+            http://127.0.0.1:18080/api/health)
+
+          test "$RESULT" = '{"status":"ok"}'
+
+          AUTH_STATUS=$(curl -s -o /dev/null \
+            -w '%{http_code}' \
+            http://127.0.0.1:18080/api/auth/me)
+
+          test "$AUTH_STATUS" = "401"
+
+          echo "Integration checks passed."
+
+      - name: Show logs on failure
+        if: failure()
+        run: |
+          docker logs backend 2>/dev/null || true
+          docker logs frontend 2>/dev/null || true
+
+      - name: Cleanup test environment
+        if: always()
+        run: |
+          docker rm -f frontend backend ci-postgres \
+            2>/dev/null || true
+          docker network rm foco-ci \
+            2>/dev/null || true
+          rm -f "$RUNNER_TEMP/backend.env"
+
+  deploy:
+    name: Deploy to production
+    needs: ci
+    if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    concurrency:
+      group: foco-analytics-production
+      cancel-in-progress: false
+
+    steps:
+      - name: Configure SSH
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          mkdir -p ~/.ssh
+
+          printf '%s\n' "$VPS_SSH_KEY" \
+            > ~/.ssh/foco-analytics-ci
+
+          printf '%s\n' "$VPS_KNOWN_HOSTS" \
+            > ~/.ssh/known_hosts
+
+          chmod 600 ~/.ssh/foco-analytics-ci
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Deploy through restricted SSH
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+          ALLOW_MIGRATIONS: ${{ inputs.allow_migrations }}
+        run: |
+          set -euo pipefail
+
+          SSH_ARGS=(
+            -i "$HOME/.ssh/foco-analytics-ci"
+            -p "$VPS_PORT"
+            -o IdentitiesOnly=yes
+            -o BatchMode=yes
+            -o StrictHostKeyChecking=yes
+            -o ConnectTimeout=15
+            -o ServerAliveInterval=30
+            -o ServerAliveCountMax=5
+          )
+
+          ssh "${SSH_ARGS[@]}" \
+            "$VPS_USER@$VPS_HOST" check
+
+          COMMAND=deploy
+
+          if [[ "$ALLOW_MIGRATIONS" == "true" ]]; then
+            COMMAND=deploy-migrations
+          fi
+
+          ssh "${SSH_ARGS[@]}" \
+            "$VPS_USER@$VPS_HOST" \
+            "$COMMAND $GITHUB_SHA"
+
+      - name: Verify production
+        run: |
+          curl --fail --silent --show-error \
+            --retry 10 --retry-all-errors \
+            --retry-delay 3 \
+            --max-time 10 \
+            https://analytics.focosaudeanimal.com.br/api/health
+
+      - name: Remove temporary SSH credentials
+        if: always()
+        run: |
+          rm -f ~/.ssh/foco-analytics-ci
