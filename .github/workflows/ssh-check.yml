@@ -1,0 +1,75 @@
+name: FOCO Analytics - SSH Connectivity Check
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  ssh-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Configure SSH
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+          VPS_KNOWN_HOSTS: ${{ secrets.VPS_KNOWN_HOSTS }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          mkdir -p ~/.ssh
+
+          printf '%s\n' "$VPS_SSH_KEY" \
+            > ~/.ssh/foco-analytics-ci
+
+          printf '%s\n' "$VPS_KNOWN_HOSTS" \
+            > ~/.ssh/known_hosts
+
+          chmod 600 ~/.ssh/foco-analytics-ci
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Validate SSH connectivity and restrictions
+        env:
+          VPS_HOST: ${{ secrets.VPS_HOST }}
+          VPS_PORT: ${{ secrets.VPS_PORT }}
+          VPS_USER: ${{ secrets.VPS_USER }}
+        run: |
+          set -euo pipefail
+
+          SSH_ARGS=(
+            -i "$HOME/.ssh/foco-analytics-ci"
+            -p "$VPS_PORT"
+            -o IdentitiesOnly=yes
+            -o BatchMode=yes
+            -o StrictHostKeyChecking=yes
+            -o ConnectTimeout=15
+          )
+
+          RESULT=$(ssh "${SSH_ARGS[@]}" \
+            "$VPS_USER@$VPS_HOST" check)
+
+          echo "$RESULT"
+
+          test "$RESULT" = \
+            "FOCO Analytics CI/CD: SSH autorizado"
+
+          echo "Testing unauthorized command..."
+
+          set +e
+          DENIED=$(ssh "${SSH_ARGS[@]}" \
+            "$VPS_USER@$VPS_HOST" whoami 2>&1)
+          STATUS=$?
+          set -e
+
+          test "$STATUS" -eq 1
+          test "$DENIED" = "Comando nao autorizado"
+
+          echo "SSH security restrictions validated."
+
+      - name: Remove temporary SSH credentials
+        if: always()
+        run: |
+          rm -f ~/.ssh/foco-analytics-ci
